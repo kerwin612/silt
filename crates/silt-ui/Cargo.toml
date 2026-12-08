@@ -1,0 +1,27 @@
+[package]
+name = "silt-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Iced 0.14 native GPU dashboard, 3-state system tray guardian, and background daemon runtime for Silt."
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono.workspace = true
+iced.workspace = true
+png.workspace = true
+silt-core.workspace = true
+silt-ipc.workspace = true
+silt-platform.workspace = true
+silt-protocol.workspace = true
+silt-rules.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tray-icon.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

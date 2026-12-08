@@ -1,0 +1,17 @@
+[package]
+name = "silt-protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Versioned zero-OS-dependency data contracts, config schemas, and IPC RPC protocol for Silt."
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true

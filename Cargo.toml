@@ -1,0 +1,75 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/silt-protocol",
+    "crates/silt-platform",
+    "crates/silt-rules",
+    "crates/silt-core",
+    "crates/silt-ipc",
+    "crates/silt-mcp",
+    "crates/silt-ui",
+    "crates/silt-gui",
+    "crates/silt",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/kerwin612/silt"
+homepage = "https://github.com/kerwin612/silt"
+description = "Pure-Rust Windows + WSL2/Docker invisible disk guardian: dual-layer VHDX X-ray, growth attribution alerts, process-aware safe cleanup, idle auto-compaction, native GPU UI, and MCP server."
+keywords = ["wsl", "wsl2", "vhdx", "disk", "mcp"]
+categories = ["command-line-utilities", "gui", "os"]
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[workspace.dependencies]
+silt-protocol = { path = "crates/silt-protocol" }
+silt-platform = { path = "crates/silt-platform" }
+silt-rules = { path = "crates/silt-rules" }
+silt-core = { path = "crates/silt-core" }
+silt-ipc = { path = "crates/silt-ipc" }
+silt-mcp = { path = "crates/silt-mcp" }
+silt-ui = { path = "crates/silt-ui" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+thiserror = "2"
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tokio = { version = "1", features = ["full"] }
+directories = "6"
+png = "0.18"
+clap = { version = "4", features = ["derive"] }
+iced = { version = "0.14", features = ["tokio", "canvas", "advanced"] }
+tray-icon = "0.24"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+opt-level = 3

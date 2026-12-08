@@ -1,0 +1,20 @@
+# Example custom Silt rules file.
+# Copy into your Silt `rules.d/` directory (run `silt rules` to see the exact path).
+
+[[rules]]
+id = "acme-wasm-cache"
+title = "Project WASM compilation cache"
+category = "Project Cache"
+path = "/home/dev/projects/acme-api/apps/server/storage/.wasm-cache"
+tier = "safe"
+reason = "Regenerable WASM compilation cache (leaves sibling uploads/backups untouched)."
+empty_dir_only = true
+
+[[rules]]
+id = "custom-puppeteer"
+title = "Custom Puppeteer browser cache"
+category = "Testing"
+path = ".cache/puppeteer"
+tier = "safe"
+reason = "Regenerable Puppeteer browser binaries."
+empty_dir_only = false

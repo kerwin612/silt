@@ -1,0 +1,29 @@
+[package]
+name = "silt-gui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Windows GUI-subsystem tray daemon and native GPU dashboard for Silt."
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "silt-gui"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+silt-core.workspace = true
+silt-ipc.workspace = true
+silt-platform.workspace = true
+silt-protocol.workspace = true
+silt-ui.workspace = true
+tokio.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

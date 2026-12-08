@@ -1,0 +1,24 @@
+[package]
+name = "silt-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Stateful disk guardian runtime, growth attribution diff engine, alert policy, idle-aware VHDX reclaim state machine, and Veil telemetry sink."
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono.workspace = true
+directories.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+silt-platform.workspace = true
+silt-protocol.workspace = true
+silt-rules.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
