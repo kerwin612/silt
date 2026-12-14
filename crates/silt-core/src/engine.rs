@@ -268,6 +268,16 @@ impl GuardianEngine {
                 self.pick_running_primary_distro(snap)
             }
         });
+        if !wake_stopped && target_distro.is_none() && snap.docker.is_none() {
+            return Ok(ScanReport {
+                timestamp: Utc::now(),
+                distro: None,
+                findings: Vec::new(),
+                safe_total_bytes: 0,
+                review_total_bytes: 0,
+                protected_total_bytes: 0,
+            });
+        }
         let mut rules_cfg = cfg.rules.clone();
         if !allow_heuristic {
             rules_cfg.enable_heuristic_drilldown = false;
@@ -532,21 +542,66 @@ impl GuardianEngine {
     /// 2. Velocity/threshold alert evaluation (+ targeted scan on sudden drop);
     /// 3. Optional Veil telemetry push + native Windows Toast;
     /// 4. Optional idle-aware auto-compaction if queued or bloat > threshold.
+    ///
+    /// All blocking OS/WSL/compaction operations run on Tokio's blocking pool so the
+    /// daemon's Named Pipe IPC workers are never starved.
     pub async fn tick_guardian(&self) -> Result<Vec<AlertEvent>, EngineError> {
+        let eng = self.clone();
+        let (cfg, snap, alerts) = tokio::task::spawn_blocking(move || eng.tick_guardian_sync())
+            .await
+            .map_err(|err| EngineError::Io(std::io::Error::other(err.to_string())))??;
+
+        for alert in &alerts {
+            push_alert_to_veil(&cfg.integrations.veil, alert).await;
+        }
+        push_snapshot_to_veil(&cfg.integrations.veil, &snap).await;
+
+        let eng_compact = self.clone();
+        let snap_compact = snap.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            eng_compact.run_pending_auto_compactions(&cfg, &snap_compact);
+        })
+        .await;
+
+        Ok(alerts)
+    }
+
+    fn tick_guardian_sync(
+        &self,
+    ) -> Result<(SiltConfig, DiskSnapshot, Vec<AlertEvent>), EngineError> {
         let cfg = self.config();
         let snap = self.refresh_snapshot(false)?;
         let mut diff = self.compute_diff(Some(cfg.alerts.velocity_window_mins))?;
 
-        // If any drive dropped sharply or is warning/critical, refresh scan for attribution.
+        // Scope background attribution scans to drives that actually host a Running
+        // WSL distro or Docker Desktop VHDX so unrelated full media/data drives never
+        // trigger pointless WSL scans.
+        let has_running_wsl = self.pick_running_primary_distro(&snap).is_some();
+        let mut watched_drives: HashSet<&str> = snap
+            .distros
+            .iter()
+            .filter(|d| d.name != "docker-desktop" && d.state == DistroRunState::Running)
+            .map(|d| d.host_drive.as_str())
+            .collect();
+        if let Some(ref dk) = snap.docker {
+            watched_drives.insert(dk.host_drive.as_str());
+        }
+        let has_scannable_target = has_running_wsl || snap.docker.is_some();
+
         let drop_bytes = (cfg.alerts.sudden_drop_gb * GB) as i64;
-        let sudden_drop = diff
+        let relevant_sudden_drop = diff
             .as_ref()
             .map(|d| {
-                d.volume_deltas
-                    .iter()
-                    .any(|v| v.free_delta_bytes <= -drop_bytes)
+                d.volume_deltas.iter().any(|v| {
+                    watched_drives.contains(v.drive.as_str()) && v.free_delta_bytes <= -drop_bytes
+                })
             })
             .unwrap_or(false);
+        let relevant_drive_unhealthy = snap
+            .volumes
+            .iter()
+            .any(|v| watched_drives.contains(v.drive.as_str()) && v.health != HealthLevel::Healthy);
+
         let mut safe_reclaimable = self
             .state
             .read()
@@ -558,29 +613,32 @@ impl GuardianEngine {
 
         // Only run background attribution scans when cooled down so a permanently
         // Warning/Critical drive never hot-loops full WSL scans on every poll tick.
-        // Also never wake a Stopped WSL distro or run deep heuristic drill-down by default.
+        // Also never wake a Stopped WSL distro, wipe last_scan when nothing is running,
+        // or run deep heuristic drill-down by default.
         let now = snap.timestamp;
-        let should_auto_scan = {
-            let st = self.state.read().expect("state lock");
-            let last_scan_at = st
-                .last_auto_scan_at
-                .or_else(|| st.last_scan.as_ref().map(|s| s.timestamp));
-            let normal_cooldown =
-                Duration::minutes(cfg.rules.background_scan_cooldown_mins.max(5) as i64);
-            let required_cooldown = if sudden_drop {
-                normal_cooldown.min(Duration::minutes(5))
+        let should_auto_scan =
+            if has_scannable_target && (relevant_sudden_drop || relevant_drive_unhealthy) {
+                let st = self.state.read().expect("state lock");
+                let last_scan_at = st
+                    .last_auto_scan_at
+                    .or_else(|| st.last_scan.as_ref().map(|s| s.timestamp));
+                let normal_cooldown =
+                    Duration::minutes(cfg.rules.background_scan_cooldown_mins.max(5) as i64);
+                let required_cooldown = if relevant_sudden_drop {
+                    normal_cooldown.min(Duration::minutes(5))
+                } else {
+                    normal_cooldown
+                };
+                match last_scan_at {
+                    Some(prev) => now.signed_duration_since(prev) >= required_cooldown,
+                    None => true,
+                }
             } else {
-                normal_cooldown
+                false
             };
-            let cooled_down = match last_scan_at {
-                Some(prev) => now.signed_duration_since(prev) >= required_cooldown,
-                None => true,
-            };
-            (sudden_drop || snap.overall_health != HealthLevel::Healthy) && cooled_down
-        };
 
         if should_auto_scan {
-            // Record attempt timestamp up front so failures or stopped distros never hot-loop.
+            // Record attempt timestamp up front so transient scan errors never hot-loop.
             self.state.write().expect("state lock").last_auto_scan_at = Some(now);
             if let Ok(scan) = self.scan_with_options(
                 None,
@@ -607,14 +665,16 @@ impl GuardianEngine {
             fired
         };
 
-        for alert in &alerts {
-            if cfg.alerts.toast_enabled {
+        if cfg.alerts.toast_enabled {
+            for alert in &alerts {
                 let _ = self.backend.send_toast(&alert.title, &alert.body);
             }
-            push_alert_to_veil(&cfg.integrations.veil, alert).await;
         }
-        push_snapshot_to_veil(&cfg.integrations.veil, &snap).await;
 
+        Ok((cfg, snap, alerts))
+    }
+
+    fn run_pending_auto_compactions(&self, cfg: &SiltConfig, snap: &DiskSnapshot) {
         // Check idle-aware auto-compact queue (also picks up persisted CLI queues!).
         if let Some(persisted) = self.reclaim.load_persisted_state() {
             if persisted.phase == ReclaimPhase::PendingIdleWindow {
@@ -663,8 +723,6 @@ impl GuardianEngine {
                 }
             }
         }
-
-        Ok(alerts)
     }
 
     /// Run full system & safety self-diagnostics (`silt doctor`).
@@ -814,16 +872,46 @@ mod tests {
     use std::sync::Mutex;
 
     struct MockBackend {
-        distro_state: DistroRunState,
+        distro_state: Mutex<DistroRunState>,
+        distro_drive: String,
+        volumes: Vec<HostVolume>,
         wsl_exec_scripts: Mutex<Vec<String>>,
     }
 
     impl MockBackend {
         fn new(distro_state: DistroRunState) -> Self {
             Self {
-                distro_state,
+                distro_state: Mutex::new(distro_state),
+                distro_drive: "C".into(),
+                // 9% free => permanently Warning under default 12% threshold.
+                volumes: vec![HostVolume {
+                    drive: "C".into(),
+                    total_bytes: 333 * 1024 * 1024 * 1024,
+                    free_bytes: 30 * 1024 * 1024 * 1024,
+                    used_bytes: 303 * 1024 * 1024 * 1024,
+                    media_kind: DiskMediaKind::Nvme,
+                    disk_model: None,
+                    health: HealthLevel::Healthy,
+                }],
                 wsl_exec_scripts: Mutex::new(Vec::new()),
             }
+        }
+
+        fn with_drives(
+            distro_state: DistroRunState,
+            distro_drive: &str,
+            volumes: Vec<HostVolume>,
+        ) -> Self {
+            Self {
+                distro_state: Mutex::new(distro_state),
+                distro_drive: distro_drive.into(),
+                volumes,
+                wsl_exec_scripts: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn set_distro_state(&self, state: DistroRunState) {
+            *self.distro_state.lock().expect("lock") = state;
         }
 
         fn scripts(&self) -> Vec<String> {
@@ -833,16 +921,7 @@ mod tests {
 
     impl PlatformBackend for MockBackend {
         fn list_host_volumes(&self) -> Result<Vec<HostVolume>, PlatformError> {
-            // 9% free => permanently Warning under default 12% threshold.
-            Ok(vec![HostVolume {
-                drive: "C".into(),
-                total_bytes: 333 * 1024 * 1024 * 1024,
-                free_bytes: 30 * 1024 * 1024 * 1024,
-                used_bytes: 303 * 1024 * 1024 * 1024,
-                media_kind: DiskMediaKind::Nvme,
-                disk_model: None,
-                health: HealthLevel::Healthy,
-            }])
+            Ok(self.volumes.clone())
         }
 
         fn vhdx_file_stats(&self, _path: &Path) -> Result<VhdxFileStats, PlatformError> {
@@ -854,13 +933,14 @@ mod tests {
         }
 
         fn list_wsl_distros(&self) -> Result<Vec<WslDistroInfo>, PlatformError> {
+            let state = *self.distro_state.lock().expect("lock");
             Ok(vec![WslDistroInfo {
                 name: "Ubuntu-24.04".into(),
                 version: 2,
-                state: self.distro_state,
-                base_path: r"C:\wsl\Ubuntu".into(),
-                vhdx_path: r"C:\wsl\Ubuntu\ext4.vhdx".into(),
-                host_drive: "C".into(),
+                state,
+                base_path: format!(r"{}:\wsl\Ubuntu", self.distro_drive),
+                vhdx_path: format!(r"{}:\wsl\Ubuntu\ext4.vhdx", self.distro_drive),
+                host_drive: self.distro_drive.clone(),
             }])
         }
 
@@ -1025,5 +1105,94 @@ mod tests {
             "second tick inside cooldown must not re-run WSL scan"
         );
         assert_eq!(engine.recent_history(10).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn tick_guardian_ignores_unrelated_unhealthy_drive_for_wsl_scan() {
+        let volumes = vec![
+            // D: is an unrelated full HDD (Warning)
+            HostVolume {
+                drive: "D".into(),
+                total_bytes: 1000 * 1024 * 1024 * 1024,
+                free_bytes: 10 * 1024 * 1024 * 1024,
+                used_bytes: 990 * 1024 * 1024 * 1024,
+                media_kind: DiskMediaKind::Hdd,
+                disk_model: None,
+                health: HealthLevel::Healthy,
+            },
+            // K: hosts WSL and is completely Healthy (200 GB / 500 GB free)
+            HostVolume {
+                drive: "K".into(),
+                total_bytes: 500 * 1024 * 1024 * 1024,
+                free_bytes: 200 * 1024 * 1024 * 1024,
+                used_bytes: 300 * 1024 * 1024 * 1024,
+                media_kind: DiskMediaKind::Nvme,
+                disk_model: None,
+                health: HealthLevel::Healthy,
+            },
+        ];
+        let backend = Arc::new(MockBackend::with_drives(
+            DistroRunState::Running,
+            "K",
+            volumes,
+        ));
+        let paths = temp_paths("unrelated-drive");
+        let engine = GuardianEngine::new(backend.clone(), paths).expect("engine");
+        let mut cfg = engine.config();
+        cfg.alerts.toast_enabled = false;
+        cfg.general.monitor_docker = false;
+        engine.update_config(cfg).expect("cfg");
+
+        let alerts = engine.tick_guardian().await.expect("tick");
+        assert!(
+            !alerts.is_empty(),
+            "unrelated unhealthy drive D: must still emit disk alert"
+        );
+        assert!(
+            backend.scripts().is_empty(),
+            "unrelated unhealthy drive D: must not trigger WSL scan on healthy drive K:"
+        );
+    }
+
+    #[tokio::test]
+    async fn tick_guardian_with_stopped_wsl_preserves_last_scan_and_cooldown() {
+        let backend = Arc::new(MockBackend::new(DistroRunState::Stopped));
+        let paths = temp_paths("preserve-scan");
+        let engine = GuardianEngine::new(backend.clone(), paths).expect("engine");
+        let mut cfg = engine.config();
+        cfg.alerts.toast_enabled = false;
+        cfg.general.monitor_docker = false;
+        engine.update_config(cfg).expect("cfg");
+
+        // Pre-populate a prior scan result.
+        engine.state.write().expect("lock").last_scan = Some(ScanReport {
+            timestamp: Utc::now() - Duration::hours(2),
+            distro: Some("Ubuntu-24.04".into()),
+            findings: Vec::new(),
+            safe_total_bytes: 1_234_567,
+            review_total_bytes: 0,
+            protected_total_bytes: 0,
+        });
+
+        // Tick while Stopped must not wipe last_scan or burn cooldown.
+        engine.tick_guardian().await.expect("tick stopped");
+        assert_eq!(
+            engine
+                .current_status()
+                .expect("status")
+                .last_scan
+                .expect("last_scan preserved")
+                .safe_total_bytes,
+            1_234_567
+        );
+        assert!(backend.scripts().is_empty());
+
+        // Once WSL starts running, next tick should scan immediately without waiting for cooldown.
+        backend.set_distro_state(DistroRunState::Running);
+        engine.tick_guardian().await.expect("tick running");
+        assert!(
+            !backend.scripts().is_empty(),
+            "starting WSL after stopped ticks must scan immediately"
+        );
     }
 }

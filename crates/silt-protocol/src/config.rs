@@ -80,7 +80,7 @@ pub struct RulesConfig {
     /// Enable heuristic drill-down into large directories to uncover unknown project caches (e.g. `storage/.wasm-cache`).
     pub enable_heuristic_drilldown: bool,
     /// Allow deep heuristic directory drill-down during automatic background guardian ticks (default: false).
-    /// Manual scans (`silt scan`, GUI Scan button, MCP `silt_scan`) still honor `enable_heuristic_drilldown`.
+    /// Manual scans (`silt scan`, GUI Scan button, MCP `scan_findings`) still honor `enable_heuristic_drilldown`.
     pub background_heuristic_drilldown: bool,
     /// Minimum cooldown in minutes between automatic background attribution scans (default: 60).
     pub background_scan_cooldown_mins: u64,

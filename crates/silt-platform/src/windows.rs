@@ -550,46 +550,23 @@ impl PlatformBackend for WindowsPlatform {
         if paths.is_empty() {
             return Ok(Vec::new());
         }
-        // Single fast shell pass over /proc/*/cwd, /proc/*/exe, /proc/*/fd/* without spawning lsof.
-        let mut script = String::from(
-            "for p in /proc/[0-9]*; do \
-             pid=${p#/proc/}; \
-             cmd=$(tr '\\0' ' ' < \"$p/cmdline\" 2>/dev/null | cut -c1-120); \
-             [ -z \"$cmd\" ] && continue; \
-             cwd=$(readlink \"$p/cwd\" 2>/dev/null); \
-             exe=$(readlink \"$p/exe\" 2>/dev/null); \
-             printf 'P|%s|%s|%s\\n' \"$pid\" \"$cmd\" \"$cwd\"; \
-             [ -n \"$exe\" ] && printf 'F|%s|%s|%s\\n' \"$pid\" \"$cmd\" \"$exe\"; \
-             for fd in \"$p\"/fd/*; do \
-               tgt=$(readlink \"$fd\" 2>/dev/null); \
-               [ -n \"$tgt\" ] && printf 'F|%s|%s|%s\\n' \"$pid\" \"$cmd\" \"$tgt\"; \
-             done; \
-           done 2>/dev/null",
-        );
-        let out = self.wsl_exec(distro, true, &script)?;
-        script.clear();
-        let mut results: HashMap<String, Vec<String>> = HashMap::new();
-        for line in out.stdout.lines() {
-            let mut cols = line.splitn(4, '|');
-            let _kind = cols.next();
-            let pid = cols.next().unwrap_or("");
-            let cmd = cols.next().unwrap_or("").trim();
-            let target = cols.next().unwrap_or("").trim();
-            if target.is_empty() || cmd.contains("/proc/[0-9]*") {
-                continue;
-            }
-            for candidate in paths {
-                let norm = candidate.trim_end_matches('/');
-                if target == norm || target.starts_with(&format!("{norm}/")) {
-                    let entry = results.entry(candidate.clone()).or_default();
-                    let label = format!("pid {pid}: {cmd}");
-                    if !entry.contains(&label) {
-                        entry.push(label);
-                    }
-                }
-            }
-        }
-        Ok(results.into_iter().collect())
+        // Single-pass procfs inspection: uses GNU find `-printf '%l'` (in-process readlink(2),
+        // zero per-fd forks) with a portable BusyBox fallback when `-printf` is unavailable.
+        let script = r#"
+ps -eo pid=,args= 2>/dev/null | awk '{pid=$1; $1=""; sub(/^ +/,""); printf "C\t%s\t%.120s\n", pid, $0}'
+if find /proc/self -maxdepth 1 -name cwd -printf '%l\n' >/dev/null 2>&1; then
+  find /proc/[0-9]* -maxdepth 2 \( -name cwd -o -name exe -o -path '/proc/[0-9]*/fd/*' \) -printf 'L\t%p\t%l\n' 2>/dev/null
+else
+  for p in /proc/[0-9]*; do
+    for l in "$p/cwd" "$p/exe" "$p"/fd/*; do
+      t=$(readlink "$l" 2>/dev/null)
+      [ -n "$t" ] && printf 'L\t%s\t%s\n' "$l" "$t"
+    done
+  done 2>/dev/null
+fi
+"#;
+        let out = self.wsl_exec(distro, true, script)?;
+        Ok(parse_open_paths_output(&out.stdout, paths))
     }
 
     fn wsl_fstrim(&self, distro: &str) -> Result<String, PlatformError> {
@@ -877,5 +854,93 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
             }
         }
         Ok(())
+    }
+}
+
+fn parse_open_paths_output(stdout: &str, paths: &[String]) -> Vec<(String, Vec<String>)> {
+    let mut pid_cmds: HashMap<&str, &str> = HashMap::new();
+    for line in stdout.lines() {
+        if let Some(rest) = line.strip_prefix("C\t") {
+            if let Some((pid, cmd)) = rest.split_once('\t') {
+                let pid = pid.trim();
+                let cmd = cmd.trim();
+                if !pid.is_empty() && !cmd.is_empty() {
+                    pid_cmds.insert(pid, cmd);
+                }
+            }
+        }
+    }
+
+    let mut results: HashMap<String, Vec<String>> = HashMap::new();
+    for line in stdout.lines() {
+        let Some(rest) = line.strip_prefix("L\t") else {
+            continue;
+        };
+        let Some((link_path, raw_target)) = rest.split_once('\t') else {
+            continue;
+        };
+        let Some(pid) = link_path
+            .strip_prefix("/proc/")
+            .and_then(|s| s.split('/').next())
+        else {
+            continue;
+        };
+        let cmd = pid_cmds.get(pid).copied().unwrap_or("");
+        if cmd.is_empty() || cmd.contains("/proc/[0-9]*") {
+            continue;
+        }
+        let target = raw_target.trim();
+        let target = target.strip_suffix(" (deleted)").unwrap_or(target);
+        if target.is_empty() {
+            continue;
+        }
+        for candidate in paths {
+            let norm = candidate.trim_end_matches('/');
+            if target == norm || target.starts_with(&format!("{norm}/")) {
+                let entry = results.entry(candidate.clone()).or_default();
+                let label = format!("pid {pid}: {cmd}");
+                if !entry.contains(&label) {
+                    entry.push(label);
+                }
+            }
+        }
+    }
+    results.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_fast_procfs_open_paths_and_ignores_self() {
+        let sample = "\
+C\t478917\t/home/u/app/loom start
+C\t681348\t/home/u/.cursor-server/bin/node server.js
+C\t999999\tfind /proc/[0-9]* -maxdepth 2
+L\t/proc/478917/fd/7\t/tmp/loom-inv-18200/state.log (deleted)
+L\t/proc/681348/exe\t/home/u/.cursor-server/bin/node
+L\t/proc/999999/cwd\t/tmp/loom-inv-18200
+";
+        let paths = vec![
+            "/tmp/loom-inv-18200".to_string(),
+            "/home/u/.cursor-server".to_string(),
+            "/home/u/.cache/go-build".to_string(),
+        ];
+        let map: HashMap<String, Vec<String>> = parse_open_paths_output(sample, &paths)
+            .into_iter()
+            .collect();
+
+        assert_eq!(
+            map.get("/tmp/loom-inv-18200"),
+            Some(&vec!["pid 478917: /home/u/app/loom start".to_string()])
+        );
+        assert_eq!(
+            map.get("/home/u/.cursor-server"),
+            Some(&vec![
+                "pid 681348: /home/u/.cursor-server/bin/node server.js".to_string()
+            ])
+        );
+        assert!(!map.contains_key("/home/u/.cache/go-build"));
     }
 }

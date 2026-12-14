@@ -913,12 +913,12 @@ pub fn build_heuristic_drill_script(scan_roots: &[String], min_kb: u64) -> Strin
         drill_script.push_str(&shell_quote(r));
     }
     drill_script.push_str(&format!(
-        "; do [ -d \"$r\" ] && find \"$r\" -xdev -maxdepth 5 \
+        "; do [ -d \"$r\" ] && find -H \"$r\" -xdev -maxdepth 5 \
          \\( -type d \\( -name '.git' -o -name '.hg' -o -name '.svn' -o -name '.cache' \
          -o -name '.nvm' -o -name '.rustup' -o -name '.pyenv' -o -name '.volta' \
          -o -name '.fnm' -o -name '.asdf' -o -name '.mise' -o -name '.sdkman' \\) -prune \\) \
          -o \\( -type d \\( -iname '*cache*' -o -iname '.logs' -o -iname 'target' -o -iname 'node_modules' \\) -prune -print \\) 2>/dev/null; \
-         done | sort -u | head -n 200 | tr '\\n' '\\0' | xargs -0 -r du -skx 2>/dev/null \
+         done | sort -u | head -n 200 | tr '\\n' '\\0' | xargs -0 -r du -skx -- 2>/dev/null \
          | awk -F'\\t' -v min={min_kb} '$1 + 0 >= min {{print}}' | sort -nr | head -n 30"
     ));
     drill_script
@@ -1067,10 +1067,11 @@ mod tests {
     #[test]
     fn heuristic_drill_script_prunes_vcs_and_avoids_per_dir_fork_loop() {
         let script = build_heuristic_drill_script(&["/home/user".to_string()], 524_288);
+        assert!(script.contains("find -H"));
         assert!(script.contains("-xdev"));
         assert!(script.contains("-name '.git'"));
         assert!(script.contains("-name '.cache'"));
-        assert!(script.contains("xargs -0 -r du -skx"));
+        assert!(script.contains("xargs -0 -r du -skx --"));
         assert!(!script.contains("while IFS= read"));
     }
 }
