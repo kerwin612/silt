@@ -7,7 +7,7 @@ use crate::history::HistoryStore;
 use crate::paths::SiltPaths;
 use crate::reclaim::{ReclaimError, ReclaimOrchestrator};
 use crate::veil_sink::{push_alert_to_veil, push_snapshot_to_veil};
-use chrono::Utc;
+use chrono::{DateTime, Duration, Utc};
 use silt_platform::{PlatformBackend, PlatformError};
 use silt_protocol::{
     AlertEvent, CleanExecutionResult, CleanItemOutcome, CleanOutcomeStatus, CleanupAction,
@@ -40,6 +40,7 @@ struct EngineState {
     config: SiltConfig,
     last_snapshot: Option<DiskSnapshot>,
     last_scan: Option<ScanReport>,
+    last_auto_scan_at: Option<DateTime<Utc>>,
     recent_alerts: Vec<AlertEvent>,
     alert_policy: AlertPolicy,
     pending_auto_compact: HashSet<String>,
@@ -84,6 +85,7 @@ impl GuardianEngine {
                 config,
                 last_snapshot: None,
                 last_scan: None,
+                last_auto_scan_at: None,
                 recent_alerts: Vec::new(),
                 alert_policy: AlertPolicy::default(),
                 pending_auto_compact,
@@ -230,17 +232,51 @@ impl GuardianEngine {
             .map(|d| d.name.clone())
     }
 
+    /// Pick primary user distro ONLY if it is already running (never wakes a `Stopped` distro).
+    pub fn pick_running_primary_distro(&self, snap: &DiskSnapshot) -> Option<String> {
+        snap.distros
+            .iter()
+            .find(|d| d.name != "docker-desktop" && d.state == DistroRunState::Running)
+            .map(|d| d.name.clone())
+    }
+
     pub fn scan(&self, distro: Option<&str>) -> Result<ScanReport, EngineError> {
         let cfg = self.config();
-        let snap = self.refresh_snapshot(false)?;
-        let target_distro = distro
-            .map(ToString::to_string)
-            .or_else(|| self.pick_primary_distro(&snap));
+        self.scan_with_options(distro, None, true, cfg.rules.enable_heuristic_drilldown)
+    }
+
+    fn scan_with_options(
+        &self,
+        distro: Option<&str>,
+        existing_snapshot: Option<&DiskSnapshot>,
+        wake_stopped: bool,
+        allow_heuristic: bool,
+    ) -> Result<ScanReport, EngineError> {
+        let cfg = self.config();
+        let owned_snap;
+        let snap = match existing_snapshot {
+            Some(s) => s,
+            None => {
+                owned_snap = self.refresh_snapshot(false)?;
+                &owned_snap
+            }
+        };
+        let target_distro = distro.map(ToString::to_string).or_else(|| {
+            if wake_stopped {
+                self.pick_primary_distro(snap)
+            } else {
+                self.pick_running_primary_distro(snap)
+            }
+        });
+        let mut rules_cfg = cfg.rules.clone();
+        if !allow_heuristic {
+            rules_cfg.enable_heuristic_drilldown = false;
+        }
         let custom = load_custom_rules(&self.paths.rules_dir);
         let report = self.rules.scan(
             target_distro.as_deref(),
             snap.docker.as_ref(),
-            &cfg.rules,
+            &rules_cfg,
             &custom,
         )?;
         self.state.write().expect("state lock").last_scan = Some(report.clone());
@@ -520,8 +556,38 @@ impl GuardianEngine {
             .map(|s| s.safe_total_bytes)
             .unwrap_or(0);
 
-        if sudden_drop || snap.overall_health != HealthLevel::Healthy {
-            if let Ok(scan) = self.scan(None) {
+        // Only run background attribution scans when cooled down so a permanently
+        // Warning/Critical drive never hot-loops full WSL scans on every poll tick.
+        // Also never wake a Stopped WSL distro or run deep heuristic drill-down by default.
+        let now = snap.timestamp;
+        let should_auto_scan = {
+            let st = self.state.read().expect("state lock");
+            let last_scan_at = st
+                .last_auto_scan_at
+                .or_else(|| st.last_scan.as_ref().map(|s| s.timestamp));
+            let normal_cooldown =
+                Duration::minutes(cfg.rules.background_scan_cooldown_mins.max(5) as i64);
+            let required_cooldown = if sudden_drop {
+                normal_cooldown.min(Duration::minutes(5))
+            } else {
+                normal_cooldown
+            };
+            let cooled_down = match last_scan_at {
+                Some(prev) => now.signed_duration_since(prev) >= required_cooldown,
+                None => true,
+            };
+            (sudden_drop || snap.overall_health != HealthLevel::Healthy) && cooled_down
+        };
+
+        if should_auto_scan {
+            // Record attempt timestamp up front so failures or stopped distros never hot-loop.
+            self.state.write().expect("state lock").last_auto_scan_at = Some(now);
+            if let Ok(scan) = self.scan_with_options(
+                None,
+                Some(&snap),
+                false,
+                cfg.rules.background_heuristic_drilldown,
+            ) {
                 safe_reclaimable = scan.safe_total_bytes;
                 if let Some(ref mut d) = diff {
                     d.suspected_causes = scan.findings.into_iter().take(5).collect();
@@ -734,5 +800,230 @@ impl GuardianEngine {
 
         let healthy = checks.iter().all(|c| c.ok);
         DoctorReport { healthy, checks }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use silt_platform::{
+        CommandOutput, GuestDiskUsage, HostIdleInfo, VhdxFileStats, WslDistroInfo, WslProcessInfo,
+        WslVersionInfo,
+    };
+    use silt_protocol::{DiskMediaKind, DockerStorage, HostVolume};
+    use std::sync::Mutex;
+
+    struct MockBackend {
+        distro_state: DistroRunState,
+        wsl_exec_scripts: Mutex<Vec<String>>,
+    }
+
+    impl MockBackend {
+        fn new(distro_state: DistroRunState) -> Self {
+            Self {
+                distro_state,
+                wsl_exec_scripts: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn scripts(&self) -> Vec<String> {
+            self.wsl_exec_scripts.lock().expect("lock").clone()
+        }
+    }
+
+    impl PlatformBackend for MockBackend {
+        fn list_host_volumes(&self) -> Result<Vec<HostVolume>, PlatformError> {
+            // 9% free => permanently Warning under default 12% threshold.
+            Ok(vec![HostVolume {
+                drive: "C".into(),
+                total_bytes: 333 * 1024 * 1024 * 1024,
+                free_bytes: 30 * 1024 * 1024 * 1024,
+                used_bytes: 303 * 1024 * 1024 * 1024,
+                media_kind: DiskMediaKind::Nvme,
+                disk_model: None,
+                health: HealthLevel::Healthy,
+            }])
+        }
+
+        fn vhdx_file_stats(&self, _path: &Path) -> Result<VhdxFileStats, PlatformError> {
+            Ok(VhdxFileStats {
+                logical_bytes: 200 * 1024 * 1024 * 1024,
+                allocated_bytes: 180 * 1024 * 1024 * 1024,
+                is_sparse: true,
+            })
+        }
+
+        fn list_wsl_distros(&self) -> Result<Vec<WslDistroInfo>, PlatformError> {
+            Ok(vec![WslDistroInfo {
+                name: "Ubuntu-24.04".into(),
+                version: 2,
+                state: self.distro_state,
+                base_path: r"C:\wsl\Ubuntu".into(),
+                vhdx_path: r"C:\wsl\Ubuntu\ext4.vhdx".into(),
+                host_drive: "C".into(),
+            }])
+        }
+
+        fn wsl_version(&self) -> Result<WslVersionInfo, PlatformError> {
+            Ok(WslVersionInfo::default())
+        }
+
+        fn wsl_exec(
+            &self,
+            _distro: &str,
+            _as_root: bool,
+            bash_script: &str,
+        ) -> Result<CommandOutput, PlatformError> {
+            self.wsl_exec_scripts
+                .lock()
+                .expect("lock")
+                .push(bash_script.to_string());
+            Ok(CommandOutput {
+                exit_code: Some(0),
+                stdout: "/home/tester\n".into(),
+                stderr: String::new(),
+            })
+        }
+
+        fn wsl_df_root(&self, _distro: &str) -> Result<GuestDiskUsage, PlatformError> {
+            Ok(GuestDiskUsage {
+                total_bytes: 1000 * 1024 * 1024 * 1024,
+                used_bytes: 170 * 1024 * 1024 * 1024,
+                avail_bytes: 830 * 1024 * 1024 * 1024,
+            })
+        }
+
+        fn wsl_list_processes(&self, _distro: &str) -> Result<Vec<WslProcessInfo>, PlatformError> {
+            Ok(Vec::new())
+        }
+
+        fn wsl_check_open_paths(
+            &self,
+            _distro: &str,
+            _paths: &[String],
+        ) -> Result<Vec<(String, Vec<String>)>, PlatformError> {
+            Ok(Vec::new())
+        }
+
+        fn wsl_fstrim(&self, _distro: &str) -> Result<String, PlatformError> {
+            Ok(String::new())
+        }
+
+        fn wsl_shutdown(&self) -> Result<(), PlatformError> {
+            Ok(())
+        }
+
+        fn wsl_terminate(&self, _distro: &str) -> Result<(), PlatformError> {
+            Ok(())
+        }
+
+        fn wsl_set_sparse(&self, _distro: &str, _enable: bool) -> Result<(), PlatformError> {
+            Ok(())
+        }
+
+        fn wsl_compact(&self, _distro: &str) -> Result<String, PlatformError> {
+            Ok(String::new())
+        }
+
+        fn wsl_move(&self, _distro: &str, _target_dir: &str) -> Result<String, PlatformError> {
+            Ok(String::new())
+        }
+
+        fn docker_storage(&self) -> Result<Option<DockerStorage>, PlatformError> {
+            Ok(None)
+        }
+
+        fn docker_exec(&self, _args: &[&str]) -> Result<CommandOutput, PlatformError> {
+            Ok(CommandOutput {
+                exit_code: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+
+        fn host_idle_info(&self) -> Result<HostIdleInfo, PlatformError> {
+            Ok(HostIdleInfo::default())
+        }
+
+        fn send_toast(&self, _title: &str, _body: &str) -> Result<(), PlatformError> {
+            Ok(())
+        }
+
+        fn query_launch_at_startup(&self) -> Result<Option<String>, PlatformError> {
+            Ok(None)
+        }
+
+        fn set_launch_at_startup(
+            &self,
+            _enabled: bool,
+            _exe_path: &Path,
+        ) -> Result<(), PlatformError> {
+            Ok(())
+        }
+    }
+
+    fn temp_paths(tag: &str) -> SiltPaths {
+        let dir = std::env::temp_dir().join(format!(
+            "silt-engine-test-{tag}-{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        SiltPaths::resolve(Some(&dir.join("config.toml")))
+    }
+
+    #[tokio::test]
+    async fn tick_guardian_never_wakes_stopped_wsl_distro() {
+        let backend = Arc::new(MockBackend::new(DistroRunState::Stopped));
+        let paths = temp_paths("stopped");
+        let engine = GuardianEngine::new(backend.clone(), paths).expect("engine");
+        let mut cfg = engine.config();
+        cfg.alerts.toast_enabled = false;
+        cfg.general.monitor_docker = false;
+        engine.update_config(cfg).expect("cfg");
+
+        engine.tick_guardian().await.expect("tick 1");
+        assert!(
+            backend.scripts().is_empty(),
+            "background tick must not call wsl_exec when distro is Stopped"
+        );
+        assert_eq!(engine.recent_history(10).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn tick_guardian_respects_cooldown_skips_heuristic_and_avoids_duplicate_snapshots() {
+        let backend = Arc::new(MockBackend::new(DistroRunState::Running));
+        let paths = temp_paths("running");
+        let engine = GuardianEngine::new(backend.clone(), paths).expect("engine");
+        let mut cfg = engine.config();
+        cfg.alerts.toast_enabled = false;
+        cfg.general.monitor_docker = false;
+        engine.update_config(cfg).expect("cfg");
+
+        engine.tick_guardian().await.expect("tick 1");
+        let after_first = backend.scripts();
+        assert!(
+            !after_first.is_empty(),
+            "first Warning tick with running WSL should run lightweight scan"
+        );
+        assert!(
+            after_first
+                .iter()
+                .all(|s| !s.contains("node_modules") && !s.contains("maxdepth")),
+            "background tick must skip deep heuristic find/du by default"
+        );
+        assert_eq!(
+            engine.recent_history(10).len(),
+            1,
+            "single tick must write only 1 snapshot (not duplicate via scan)"
+        );
+
+        // Second immediate tick must be skipped due to background_scan_cooldown_mins (60m).
+        engine.tick_guardian().await.expect("tick 2");
+        assert_eq!(
+            backend.scripts().len(),
+            after_first.len(),
+            "second tick inside cooldown must not re-run WSL scan"
+        );
+        assert_eq!(engine.recent_history(10).len(), 2);
     }
 }

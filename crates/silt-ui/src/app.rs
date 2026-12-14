@@ -168,6 +168,7 @@ impl SiltApp {
                         let _ipc_handle = spawn_ipc_server(bg_engine.clone(), bg_ipc_tx);
                         let _ = bg_engine.tick_guardian().await;
                         let mut interval = tokio::time::interval(Duration::from_secs(poll_secs));
+                        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                         interval.tick().await;
                         loop {
                             interval.tick().await;

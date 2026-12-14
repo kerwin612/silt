@@ -79,6 +79,11 @@ impl Default for AlertConfig {
 pub struct RulesConfig {
     /// Enable heuristic drill-down into large directories to uncover unknown project caches (e.g. `storage/.wasm-cache`).
     pub enable_heuristic_drilldown: bool,
+    /// Allow deep heuristic directory drill-down during automatic background guardian ticks (default: false).
+    /// Manual scans (`silt scan`, GUI Scan button, MCP `silt_scan`) still honor `enable_heuristic_drilldown`.
+    pub background_heuristic_drilldown: bool,
+    /// Minimum cooldown in minutes between automatic background attribution scans (default: 60).
+    pub background_scan_cooldown_mins: u64,
     /// Minimum directory size (MB) to drill into during heuristic scan.
     pub heuristic_min_dir_mb: u64,
     /// Minimum finding size (MB) to surface in scan reports.
@@ -93,6 +98,8 @@ impl Default for RulesConfig {
     fn default() -> Self {
         Self {
             enable_heuristic_drilldown: true,
+            background_heuristic_drilldown: false,
+            background_scan_cooldown_mins: 60,
             heuristic_min_dir_mb: 512,
             min_finding_mb: 50,
             extra_wsl_scan_roots: Vec::new(),

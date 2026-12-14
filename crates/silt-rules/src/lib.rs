@@ -640,13 +640,13 @@ printf '%s\n' "${roots[@]}" | sort -u
             }
         }
 
-        let mut du_script = String::from("for p in");
+        let mut du_script = String::from("paths=(); for p in");
         for c in &candidates {
             du_script.push(' ');
             du_script.push_str(&shell_quote(&c.path));
         }
         du_script.push_str(
-            "; do if [ -e \"$p\" ]; then sz=$(du -sb \"$p\" 2>/dev/null | cut -f1); [ -n \"$sz\" ] && printf '%s\\t%s\\n' \"$sz\" \"$p\"; fi; done",
+            "; do [ -e \"$p\" ] && paths+=(\"$p\"); done; if [ ${#paths[@]} -gt 0 ]; then du -sbx -- \"${paths[@]}\" 2>/dev/null || true; fi",
         );
         let du_out = self.backend.wsl_exec(distro, false, &du_script)?;
         let mut sizes: HashMap<String, u64> = HashMap::new();
@@ -705,7 +705,7 @@ printf '%s\n' "${roots[@]}" | sort -u
         let tmp_out = self.backend.wsl_exec(
             distro,
             false,
-            "du -sb /tmp/* 2>/dev/null | sort -nr | head -n 20",
+            "du -sbx /tmp/* 2>/dev/null | sort -nr | head -n 20",
         )?;
         for line in tmp_out.stdout.lines() {
             if let Some((sz_s, path)) = line.split_once('\t') {
@@ -761,14 +761,7 @@ printf '%s\n' "${roots[@]}" | sort -u
                 scan_roots.push("/home/.ws/.in_wsl/ws".to_string());
             }
             let min_kb = (config.heuristic_min_dir_mb.max(config.min_finding_mb)) * 1024;
-            let mut drill_script = String::from("for r in");
-            for r in &scan_roots {
-                drill_script.push(' ');
-                drill_script.push_str(&shell_quote(r));
-            }
-            drill_script.push_str(&format!(
-                "; do [ -d \"$r\" ] && find \"$r\" -maxdepth 6 -type d \\( -iname '*cache*' -o -iname '.logs' -o -iname 'target' -o -iname 'node_modules' \\) -prune 2>/dev/null; done | sort -u | while IFS= read -r d; do sz=$(du -sk \"$d\" 2>/dev/null | cut -f1); [ -n \"$sz\" ] && [ \"$sz\" -ge {min_kb} ] && printf '%s\\t%s\\n' \"$sz\" \"$d\"; done | sort -nr | head -n 30"
-            ));
+            let drill_script = build_heuristic_drill_script(&scan_roots, min_kb);
 
             if let Ok(drill_out) = self.backend.wsl_exec(distro, false, &drill_script) {
                 for line in drill_out.stdout.lines() {
@@ -906,6 +899,29 @@ printf '%s\n' "${roots[@]}" | sort -u
 /// Safely single-quote a path for bash execution.
 pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Build a bounded, low-fork heuristic drill-down command for WSL:
+/// - `-xdev` prevents crossing filesystem boundaries (e.g. `/mnt/c`)
+/// - Prunes `.git`, `.cache`, and language runtime/toolchain trees without descending
+/// - Prunes matched cache/build dirs (`node_modules`, `target`, `*cache*`, `.logs`)
+/// - Batches `du -skx` via `xargs -0 -r` instead of forking per directory in a shell loop
+pub fn build_heuristic_drill_script(scan_roots: &[String], min_kb: u64) -> String {
+    let mut drill_script = String::from("for r in");
+    for r in scan_roots {
+        drill_script.push(' ');
+        drill_script.push_str(&shell_quote(r));
+    }
+    drill_script.push_str(&format!(
+        "; do [ -d \"$r\" ] && find \"$r\" -xdev -maxdepth 5 \
+         \\( -type d \\( -name '.git' -o -name '.hg' -o -name '.svn' -o -name '.cache' \
+         -o -name '.nvm' -o -name '.rustup' -o -name '.pyenv' -o -name '.volta' \
+         -o -name '.fnm' -o -name '.asdf' -o -name '.mise' -o -name '.sdkman' \\) -prune \\) \
+         -o \\( -type d \\( -iname '*cache*' -o -iname '.logs' -o -iname 'target' -o -iname 'node_modules' \\) -prune -print \\) 2>/dev/null; \
+         done | sort -u | head -n 200 | tr '\\n' '\\0' | xargs -0 -r du -skx 2>/dev/null \
+         | awk -F'\\t' -v min={min_kb} '$1 + 0 >= min {{print}}' | sort -nr | head -n 30"
+    ));
+    drill_script
 }
 
 #[cfg(test)]
@@ -1046,5 +1062,15 @@ mod tests {
         assert!(is_path_protected("/home/u/app/storage/uploads", &[]));
         assert!(is_path_protected("/home/u/app/loom.db", &[]));
         assert!(!is_path_protected("/home/u/app/storage/.wasm-cache", &[]));
+    }
+
+    #[test]
+    fn heuristic_drill_script_prunes_vcs_and_avoids_per_dir_fork_loop() {
+        let script = build_heuristic_drill_script(&["/home/user".to_string()], 524_288);
+        assert!(script.contains("-xdev"));
+        assert!(script.contains("-name '.git'"));
+        assert!(script.contains("-name '.cache'"));
+        assert!(script.contains("xargs -0 -r du -skx"));
+        assert!(!script.contains("while IFS= read"));
     }
 }
