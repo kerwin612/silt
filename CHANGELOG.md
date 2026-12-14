@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.1.1] - 2026-12-14
+
+### Fixed
+- **Stop `vmmemWSL` memory blowup from background WSL scan hot-loop** (`17cb940`):
+  - Added `rules.background_scan_cooldown_mins` (default `60`, minimum `5`) and `rules.background_heuristic_drilldown` (default `false`) so permanently Warning/Critical drives no longer run full WSL scans on every 3-minute poll tick.
+  - Background guardian ticks never wake `Stopped` WSL distros and reuse the tick snapshot instead of writing duplicate `history.jsonl` entries.
+  - Set `MissedTickBehavior::Delay` on the daemon polling timer to prevent burst catch-up loops.
+  - Batched built-in `du -sbx`, bounded `/tmp/*` with `-x`, and pruned VCS/toolchain trees with `xargs -0 -r du -skx` in heuristic drill-down.
+- **Scoped background auto-scan & preserved `last_scan` / cooldown**:
+  - Background auto-scans now trigger only for drives that actually host a `Running` WSL distro or Docker Desktop VHDX, so unrelated full data/media drives never trigger pointless WSL scans (while still emitting host disk alerts).
+  - Ticks while WSL is `Stopped` no longer overwrite `last_scan` with an empty report or consume the scan cooldown before WSL starts.
+- **Zero-fork procfs `SafetyGate` (`wsl_check_open_paths`)**:
+  - Replaced the per-FD bash `readlink` fork loop with a single `ps` + GNU `find -printf '%l'` pass (with automatic BusyBox fallback), cutting open-FD inspection time by >15x and eliminating thousands of WSL process forks per scan.
+- **Non-blocking daemon tick & symlink-root heuristic traversal**:
+  - Offloaded synchronous OS/WSL/compaction work inside `tick_guardian()` onto `tokio::task::spawn_blocking` so the Named Pipe IPC server stays responsive during scans and compactions, and broadcast `StatusUpdated` immediately after each tick.
+  - Used `find -H` in heuristic drill-down so symlinked `extra_wsl_scan_roots` are traversed while internal symlinks remain unfollowed.
+
 ## [0.1.0] - 2026-12-08
 
 ### Added

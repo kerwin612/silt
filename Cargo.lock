@@ -3385,7 +3385,7 @@ dependencies = [
 
 [[package]]
 name = "silt"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3406,7 +3406,7 @@ dependencies = [
 
 [[package]]
 name = "silt-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "directories",
@@ -3423,7 +3423,7 @@ dependencies = [
 
 [[package]]
 name = "silt-gui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -3439,7 +3439,7 @@ dependencies = [
 
 [[package]]
 name = "silt-ipc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -3453,7 +3453,7 @@ dependencies = [
 
 [[package]]
 name = "silt-mcp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -3466,7 +3466,7 @@ dependencies = [
 
 [[package]]
 name = "silt-platform"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "serde",
@@ -3480,7 +3480,7 @@ dependencies = [
 
 [[package]]
 name = "silt-protocol"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "serde",
@@ -3490,7 +3490,7 @@ dependencies = [
 
 [[package]]
 name = "silt-rules"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "serde",
@@ -3504,7 +3504,7 @@ dependencies = [
 
 [[package]]
 name = "silt-ui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "iced",
