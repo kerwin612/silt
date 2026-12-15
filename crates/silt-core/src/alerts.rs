@@ -60,11 +60,12 @@ impl AlertPolicy {
             if !self.can_fire(&key, now, cooldown) {
                 continue;
             }
-            let distro_name = snapshot
+            let distro = snapshot
                 .distros
                 .iter()
-                .find(|d| d.host_drive == vol.drive)
-                .map(|d| d.name.clone());
+                .find(|d| d.host_drive == vol.drive && d.name != "docker-desktop")
+                .or_else(|| snapshot.distros.iter().find(|d| d.host_drive == vol.drive));
+            let distro_name = distro.map(|d| d.name.clone());
             let title = format!(
                 "{} Drive {}: only {} free ({:.1}%)",
                 if vol.health == HealthLevel::Critical {
@@ -76,8 +77,18 @@ impl AlertPolicy {
                 format_bytes(vol.free_bytes),
                 vol.free_pct()
             );
-            let mut body = match &distro_name {
-                Some(name) => format!("Hosts WSL distro '{name}'."),
+            let mut body = match distro {
+                Some(d) if d.reclaimable_bloat_bytes > 0 => format!(
+                    "Hosts WSL '{}' (VHDX {}, bloat {}).",
+                    d.name,
+                    format_bytes(d.vhdx_allocated_bytes),
+                    format_bytes(d.reclaimable_bloat_bytes)
+                ),
+                Some(d) => format!(
+                    "Hosts WSL '{}' (VHDX {}).",
+                    d.name,
+                    format_bytes(d.vhdx_allocated_bytes)
+                ),
                 None => "Host fixed volume is running low on space.".to_string(),
             };
             if safe_reclaimable_bytes > 0 {
@@ -85,6 +96,8 @@ impl AlertPolicy {
                     " Safe caches reclaimable: {}.",
                     format_bytes(safe_reclaimable_bytes)
                 ));
+            } else if distro.is_some() {
+                body.push_str(" Run `silt scan` to inspect caches.");
             }
             self.last_fired.insert(key.clone(), now);
             alerts.push(AlertEvent {
@@ -116,18 +129,28 @@ impl AlertPolicy {
                         .take(3)
                         .map(|c| format!("{} ({})", c.title, format_bytes(c.size_bytes)))
                         .collect();
-                    let body = if causes.is_empty() {
-                        format!(
-                            "Remaining free: {}. Run `silt scan` to inspect.",
-                            format_bytes(vd.current_free_bytes)
-                        )
-                    } else {
-                        format!(
-                            "Top caches: {}. Remaining: {}.",
-                            causes.join(", "),
-                            format_bytes(vd.current_free_bytes)
-                        )
-                    };
+                    let body =
+                        if !causes.is_empty() {
+                            format!(
+                                "Top caches: {}. Remaining: {}.",
+                                causes.join(", "),
+                                format_bytes(vd.current_free_bytes)
+                            )
+                        } else if let Some(dd) = d.distro_deltas.iter().find(|dd| {
+                            dd.host_drive == vd.drive && dd.vhdx_allocated_delta_bytes > 0
+                        }) {
+                            format!(
+                                "{} VHDX grew +{}. Remaining: {}. Run `silt scan` to inspect.",
+                                dd.name,
+                                format_bytes(dd.vhdx_allocated_delta_bytes as u64),
+                                format_bytes(vd.current_free_bytes)
+                            )
+                        } else {
+                            format!(
+                                "Remaining free: {}. Run `silt scan` to inspect.",
+                                format_bytes(vd.current_free_bytes)
+                            )
+                        };
                     self.last_fired.insert(key.clone(), now);
                     alerts.push(AlertEvent {
                         id: format!("{key}@{}", now.timestamp()),
@@ -183,5 +206,73 @@ mod tests {
             evaluate_volume_health(2 * gb, 112 * gb, &cfg),
             HealthLevel::Critical
         );
+    }
+
+    #[test]
+    fn velocity_alert_attributes_vhdx_growth_without_du_scan() {
+        use silt_protocol::{
+            DiskMediaKind, DistroDelta, DistroRunState, HostVolume, VolumeDelta, WslDistroStorage,
+        };
+        let gb = 1024 * 1024 * 1024;
+        let now = Utc::now();
+        let snap = DiskSnapshot {
+            timestamp: now,
+            overall_health: HealthLevel::Warning,
+            volumes: vec![HostVolume {
+                drive: "K".into(),
+                total_bytes: 200 * gb,
+                free_bytes: 12 * gb,
+                used_bytes: 188 * gb,
+                media_kind: DiskMediaKind::Nvme,
+                disk_model: None,
+                health: HealthLevel::Warning,
+            }],
+            distros: vec![WslDistroStorage {
+                name: "Ubuntu".into(),
+                wsl_version: 2,
+                state: DistroRunState::Running,
+                base_path: r"K:\ubuntu".into(),
+                vhdx_path: r"K:\ubuntu\ext4.vhdx".into(),
+                host_drive: "K".into(),
+                vhdx_logical_bytes: 180 * gb,
+                vhdx_allocated_bytes: 164 * gb,
+                is_sparse: true,
+                guest_used_bytes: Some(122 * gb),
+                guest_virtual_total_bytes: Some(1024 * gb),
+                host_free_bytes: 12 * gb,
+                host_total_bytes: 200 * gb,
+                reclaimable_bloat_bytes: 42 * gb,
+                health: HealthLevel::Warning,
+            }],
+            docker: None,
+            wsl_version_string: None,
+            supports_native_compact: true,
+        };
+        let diff = DiskDiffReport {
+            from_timestamp: now - Duration::minutes(20),
+            to_timestamp: now,
+            elapsed_secs: 1200,
+            volume_deltas: vec![VolumeDelta {
+                drive: "K".into(),
+                free_delta_bytes: -(5 * gb as i64),
+                current_free_bytes: 12 * gb,
+                current_total_bytes: 200 * gb,
+            }],
+            distro_deltas: vec![DistroDelta {
+                name: "Ubuntu".into(),
+                host_drive: "K".into(),
+                vhdx_allocated_delta_bytes: 4 * gb as i64,
+                guest_used_delta_bytes: Some(4 * gb as i64),
+                current_vhdx_allocated_bytes: 164 * gb,
+                current_guest_used_bytes: Some(122 * gb),
+            }],
+            suspected_causes: Vec::new(),
+        };
+
+        let mut policy = AlertPolicy::default();
+        let alerts = policy.evaluate(&snap, Some(&diff), 0, &AlertConfig::default());
+        assert_eq!(alerts.len(), 2);
+        assert!(alerts[0].body.contains("VHDX") && alerts[0].body.contains("bloat"));
+        assert!(alerts[1].body.contains("Ubuntu VHDX grew +"));
     }
 }

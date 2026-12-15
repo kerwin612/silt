@@ -871,12 +871,20 @@ impl SiltApp {
             None => ("Unscanned".into(), "Click 'Scan Caches'".into()),
         };
         let (docker_val, docker_sub) = match &st.snapshot.docker {
-            Some(dk) => (
+            Some(dk) if dk.total_reclaimable_bytes() > 0 => (
                 format_bytes(dk.vhdx_allocated_bytes),
                 format!(
                     "Drive {}: · {} reclaimable",
                     dk.host_drive,
                     format_bytes(dk.total_reclaimable_bytes())
+                ),
+            ),
+            Some(dk) => (
+                format_bytes(dk.vhdx_allocated_bytes),
+                format!(
+                    "Drive {}: · {} · Scan for df",
+                    dk.host_drive,
+                    if dk.is_sparse { "sparse" } else { "dense" }
                 ),
             ),
             None => ("Not Found".into(), "Docker Desktop absent".into()),

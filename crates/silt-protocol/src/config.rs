@@ -77,9 +77,17 @@ impl Default for AlertConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RulesConfig {
+    /// Allow automatic background cache scans during daemon ticks (default: false).
+    ///
+    /// By default Silt runs in **passive-first zero-traversal mode**: background ticks only read
+    /// O(1) Win32 volume/VHDX metadata and superblock `df /` (~40ms, zero inode/dentry cache
+    /// growth in `vmmemWSL`). Deep `du`/`find` scans run only when explicitly triggered via
+    /// `silt scan`, the GUI Scan button, or MCP `scan_findings`.
+    pub background_auto_scan: bool,
     /// Enable heuristic drill-down into large directories to uncover unknown project caches (e.g. `storage/.wasm-cache`).
     pub enable_heuristic_drilldown: bool,
     /// Allow deep heuristic directory drill-down during automatic background guardian ticks (default: false).
+    /// Only takes effect when `background_auto_scan = true`.
     /// Manual scans (`silt scan`, GUI Scan button, MCP `scan_findings`) still honor `enable_heuristic_drilldown`.
     pub background_heuristic_drilldown: bool,
     /// Minimum cooldown in minutes between automatic background attribution scans (default: 60).
@@ -97,6 +105,7 @@ pub struct RulesConfig {
 impl Default for RulesConfig {
     fn default() -> Self {
         Self {
+            background_auto_scan: false,
             enable_heuristic_drilldown: true,
             background_heuristic_drilldown: false,
             background_scan_cooldown_mins: 60,

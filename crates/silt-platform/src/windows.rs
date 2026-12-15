@@ -18,7 +18,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use tracing::{debug, warn};
 use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -49,12 +49,14 @@ struct PhysicalDiskMeta {
 
 pub struct WindowsPlatform {
     disk_meta_cache: OnceLock<HashMap<String, PhysicalDiskMeta>>,
+    wsl_version_cache: Mutex<Option<WslVersionInfo>>,
 }
 
 impl WindowsPlatform {
     pub fn new() -> Self {
         Self {
             disk_meta_cache: OnceLock::new(),
+            wsl_version_cache: Mutex::new(None),
         }
     }
 
@@ -433,6 +435,11 @@ impl PlatformBackend for WindowsPlatform {
     }
 
     fn wsl_version(&self) -> Result<WslVersionInfo, PlatformError> {
+        if let Ok(guard) = self.wsl_version_cache.lock() {
+            if let Some(ref cached) = *guard {
+                return Ok(cached.clone());
+            }
+        }
         let out = run_hidden("wsl.exe", &["--version"], &[("WSL_UTF8", "1")])?;
         let first_line = out.stdout.lines().next().unwrap_or("").trim().to_string();
         let ver_token = first_line
@@ -447,14 +454,18 @@ impl PlatformBackend for WindowsPlatform {
         let major = nums.first().copied().unwrap_or(0);
         let minor = nums.get(1).copied().unwrap_or(0);
         let supports_modern = major >= 3 || (major == 2 && minor >= 3);
-        Ok(WslVersionInfo {
+        let info = WslVersionInfo {
             raw_version: ver_token,
             major,
             minor,
             supports_native_compact: supports_modern,
             supports_native_move: supports_modern,
             supports_sparse: major >= 2,
-        })
+        };
+        if let Ok(mut guard) = self.wsl_version_cache.lock() {
+            *guard = Some(info.clone());
+        }
+        Ok(info)
     }
 
     fn wsl_exec(
@@ -649,21 +660,33 @@ fi
         Ok(out.stdout.trim().to_string())
     }
 
-    fn docker_storage(&self) -> Result<Option<DockerStorage>, PlatformError> {
+    fn docker_storage_vhdx_only(&self) -> Result<Option<DockerStorage>, PlatformError> {
         let Some(vhdx) = find_docker_vhdx() else {
             return Ok(None);
         };
         let stats = self.vhdx_file_stats(&vhdx).unwrap_or_default();
         let vhdx_str = vhdx.to_string_lossy().to_string();
         let host_drive = extract_drive_letter(&vhdx_str);
+        Ok(Some(DockerStorage {
+            vhdx_path: vhdx_str,
+            host_drive,
+            vhdx_logical_bytes: stats.logical_bytes,
+            vhdx_allocated_bytes: stats.allocated_bytes,
+            is_sparse: stats.is_sparse,
+            images_bytes: 0,
+            images_reclaimable_bytes: 0,
+            containers_bytes: 0,
+            volumes_bytes: 0,
+            volumes_reclaimable_bytes: 0,
+            build_cache_bytes: 0,
+            build_cache_reclaimable_bytes: 0,
+        }))
+    }
 
-        let mut images_bytes = 0;
-        let mut images_reclaimable_bytes = 0;
-        let mut containers_bytes = 0;
-        let mut volumes_bytes = 0;
-        let mut volumes_reclaimable_bytes = 0;
-        let mut build_cache_bytes = 0;
-        let mut build_cache_reclaimable_bytes = 0;
+    fn docker_storage(&self) -> Result<Option<DockerStorage>, PlatformError> {
+        let Some(mut storage) = self.docker_storage_vhdx_only()? else {
+            return Ok(None);
+        };
 
         #[derive(Deserialize)]
         struct DockerDfRow {
@@ -683,19 +706,19 @@ fi
                         let rec = parse_docker_size_bytes(&row.reclaimable);
                         match row.kind.to_ascii_lowercase().as_str() {
                             "images" => {
-                                images_bytes = sz;
-                                images_reclaimable_bytes = rec;
+                                storage.images_bytes = sz;
+                                storage.images_reclaimable_bytes = rec;
                             }
                             "containers" => {
-                                containers_bytes = sz;
+                                storage.containers_bytes = sz;
                             }
                             "local volumes" => {
-                                volumes_bytes = sz;
-                                volumes_reclaimable_bytes = rec;
+                                storage.volumes_bytes = sz;
+                                storage.volumes_reclaimable_bytes = rec;
                             }
                             "build cache" => {
-                                build_cache_bytes = sz;
-                                build_cache_reclaimable_bytes = rec;
+                                storage.build_cache_bytes = sz;
+                                storage.build_cache_reclaimable_bytes = rec;
                             }
                             _ => {}
                         }
@@ -706,20 +729,7 @@ fi
             }
         }
 
-        Ok(Some(DockerStorage {
-            vhdx_path: vhdx_str,
-            host_drive,
-            vhdx_logical_bytes: stats.logical_bytes,
-            vhdx_allocated_bytes: stats.allocated_bytes,
-            is_sparse: stats.is_sparse,
-            images_bytes,
-            images_reclaimable_bytes,
-            containers_bytes,
-            volumes_bytes,
-            volumes_reclaimable_bytes,
-            build_cache_bytes,
-            build_cache_reclaimable_bytes,
-        }))
+        Ok(Some(storage))
     }
 
     fn docker_exec(&self, args: &[&str]) -> Result<CommandOutput, PlatformError> {

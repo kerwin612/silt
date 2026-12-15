@@ -135,6 +135,11 @@ pub trait PlatformBackend: Send + Sync {
 
     fn docker_storage(&self) -> Result<Option<DockerStorage>, PlatformError>;
 
+    /// Lightweight passive-only Docker VHDX metadata check (avoids invoking `docker system df`).
+    fn docker_storage_vhdx_only(&self) -> Result<Option<DockerStorage>, PlatformError> {
+        self.docker_storage()
+    }
+
     fn docker_exec(&self, args: &[&str]) -> Result<CommandOutput, PlatformError>;
 
     fn host_idle_info(&self) -> Result<HostIdleInfo, PlatformError>;

@@ -75,7 +75,8 @@ When you run AI coding agents (**Antigravity, Claude Code, Cursor, Codex CLI, Ge
 | Capability | Silt | Generic WSL GUI Managers | Generic Dev Cleaners (`kondo` / `npkill`) | PowerShell Compact Scripts |
 | :--- | :---: | :---: | :---: | :---: |
 | Exact NTFS sparse allocation (`GetCompressedFileSizeW`) vs guest `df` | **Yes** | Partial | No | No |
-| Sudden-drop velocity & growth attribution alerts (Toast) | **Yes** | No | No | No |
+| Passive-first zero background `du`/`find` (zero `vmmemWSL` memory creep) | **Yes** | Varies | N/A | N/A |
+| Sudden-drop velocity & VHDX growth attribution alerts (Toast) | **Yes** | No | No | No |
 | Unknown project cache driller (`.wasm-cache`, `.node/npm-cache`) | **Yes** | No | No | No |
 | `/proc/*/fd` open-handle & `.nvm`/toolchain `SafetyGate` | **Yes** | No | No | No |
 | 4-gate Idle-Aware WSL 3.0 `sparse ↔ compact` state machine | **Yes** | Manual | No | Manual |
@@ -96,7 +97,7 @@ Downloads the latest verified GitHub Release (`SHA256SUMS.txt` checked), install
 
 > **Offline / Restricted Network Install:** Pass `-ZipPath` directly to `install.ps1`:
 > ```powershell
-> .\install.ps1 -ZipPath .\silt-v0.1.0-windows-x86_64.zip
+> .\install.ps1 -ZipPath .\silt-v0.1.2-windows-x86_64.zip
 > ```
 
 ### Option B — Portable ZIP Bundle (Zero-Install)

@@ -41,6 +41,19 @@ Silt is structured as a **strict, cycle-free Rust workspace** (`edition = "2024"
 7. **`silt-ui`**: `iced 0.14` native GPU dashboard + `tray-icon 0.24` 3-state status tray thread + background guardian ticker.
 8. **`silt`**: Unified `clap` binary (`daemon`, `ui`, `status`, `diff`, `scan`, `clean`, `compact`, `move`, `mcp`, `doctor`, `rules`).
 
+## Passive-First Background Resource Budget
+
+A resident disk guardian must stay invisible (`~0%` CPU, zero GPU frames when closed to tray, zero `vmmemWSL` memory creep). Silt enforces a strict separation between **passive O(1) telemetry** and **on-demand deep inspection**:
+
+- **Background ticks (`tick_guardian`, every 180s)**:
+  - Host volumes: Win32 `GetDiskFreeSpaceExW` (<1ms, 0 child processes).
+  - VHDX allocation (WSL + Docker): Win32 `GetCompressedFileSizeW` (<1ms, 0 child processes).
+  - WSL version & physical disk bus: cached in-process after first lookup.
+  - WSL guest usage: superblock `df -B1 /` (`statfs(2)` only, ~40ms) **only** on already-`Running` user distros (never wakes `Stopped` distros, skips `docker-desktop`).
+  - **Zero** `du`, **zero** `find`, **zero** `/proc` scans, and **zero** `docker system df` in background by default (`rules.background_auto_scan = false`). Alerts attribute sudden drops using O(1) VHDX allocation deltas without touching Linux dentries/inodes.
+- **On-demand scans (`silt scan`, GUI Scan, MCP `scan_findings`)**:
+  - Full 24 built-in rules + `rules.d/*.toml` + pruned `-xdev` heuristic driller + zero-fork procfs `SafetyGate` + `docker system df`.
+
 ## Reclaim State Machine
 
 On WSL 3.0+, `--manage <distro> --compact` rejects VHDX files with the NTFS sparse attribute enabled (`ERROR_VIRTUAL_DISK_LIMITATION`). Silt's `ReclaimOrchestrator` persists phase transitions to `reclaim_state.json` and runs:

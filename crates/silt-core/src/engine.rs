@@ -142,7 +142,9 @@ impl GuardianEngine {
                 .copied()
                 .unwrap_or((0, 0, HealthLevel::Healthy));
 
-            let guest_df = if d.state == DistroRunState::Running || wake_stopped {
+            let guest_df = if d.name != "docker-desktop"
+                && (d.state == DistroRunState::Running || wake_stopped)
+            {
                 self.backend.wsl_df_root(&d.name).ok()
             } else {
                 None
@@ -172,8 +174,10 @@ impl GuardianEngine {
             });
         }
 
+        // Passive snapshot reads only Win32 docker_data.vhdx allocation (0 subprocesses,
+        // 0 `docker system df` daemon traversal). Full Docker breakdown runs on explicit scan.
         let docker = if cfg.general.monitor_docker {
-            self.backend.docker_storage().ok().flatten()
+            self.backend.docker_storage_vhdx_only().ok().flatten()
         } else {
             None
         };
@@ -268,7 +272,24 @@ impl GuardianEngine {
                 self.pick_running_primary_distro(snap)
             }
         });
-        if !wake_stopped && target_distro.is_none() && snap.docker.is_none() {
+        let docker_for_scan = if cfg.general.monitor_docker {
+            if wake_stopped {
+                let full = self.backend.docker_storage().ok().flatten();
+                if let Some(ref dk) = full {
+                    if let Some(ref mut last) =
+                        self.state.write().expect("state lock").last_snapshot
+                    {
+                        last.docker = Some(dk.clone());
+                    }
+                }
+                full
+            } else {
+                snap.docker.clone()
+            }
+        } else {
+            None
+        };
+        if !wake_stopped && target_distro.is_none() && docker_for_scan.is_none() {
             return Ok(ScanReport {
                 timestamp: Utc::now(),
                 distro: None,
@@ -285,7 +306,7 @@ impl GuardianEngine {
         let custom = load_custom_rules(&self.paths.rules_dir);
         let report = self.rules.scan(
             target_distro.as_deref(),
-            snap.docker.as_ref(),
+            docker_for_scan.as_ref(),
             &rules_cfg,
             &custom,
         )?;
@@ -611,31 +632,33 @@ impl GuardianEngine {
             .map(|s| s.safe_total_bytes)
             .unwrap_or(0);
 
-        // Only run background attribution scans when cooled down so a permanently
-        // Warning/Critical drive never hot-loops full WSL scans on every poll tick.
-        // Also never wake a Stopped WSL distro, wipe last_scan when nothing is running,
-        // or run deep heuristic drill-down by default.
+        // Passive-first guarantee: background ticks NEVER traverse WSL filesystems unless the user
+        // explicitly opted into `rules.background_auto_scan = true`. Even when opted in, scans are
+        // strictly cooldown-gated, scoped to unhealthy/dropping WSL or Docker drives, never wake a
+        // Stopped distro, and skip deep heuristic drill-down by default.
         let now = snap.timestamp;
-        let should_auto_scan =
-            if has_scannable_target && (relevant_sudden_drop || relevant_drive_unhealthy) {
-                let st = self.state.read().expect("state lock");
-                let last_scan_at = st
-                    .last_auto_scan_at
-                    .or_else(|| st.last_scan.as_ref().map(|s| s.timestamp));
-                let normal_cooldown =
-                    Duration::minutes(cfg.rules.background_scan_cooldown_mins.max(5) as i64);
-                let required_cooldown = if relevant_sudden_drop {
-                    normal_cooldown.min(Duration::minutes(5))
-                } else {
-                    normal_cooldown
-                };
-                match last_scan_at {
-                    Some(prev) => now.signed_duration_since(prev) >= required_cooldown,
-                    None => true,
-                }
+        let should_auto_scan = if cfg.rules.background_auto_scan
+            && has_scannable_target
+            && (relevant_sudden_drop || relevant_drive_unhealthy)
+        {
+            let st = self.state.read().expect("state lock");
+            let last_scan_at = st
+                .last_auto_scan_at
+                .or_else(|| st.last_scan.as_ref().map(|s| s.timestamp));
+            let normal_cooldown =
+                Duration::minutes(cfg.rules.background_scan_cooldown_mins.max(5) as i64);
+            let required_cooldown = if relevant_sudden_drop {
+                normal_cooldown.min(Duration::minutes(5))
             } else {
-                false
+                normal_cooldown
             };
+            match last_scan_at {
+                Some(prev) => now.signed_duration_since(prev) >= required_cooldown,
+                None => true,
+            }
+        } else {
+            false
+        };
 
         if should_auto_scan {
             // Record attempt timestamp up front so transient scan errors never hot-loop.
@@ -1052,6 +1075,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tick_guardian_defaults_to_zero_traversal_passive_mode() {
+        let backend = Arc::new(MockBackend::new(DistroRunState::Running));
+        let paths = temp_paths("passive-default");
+        let engine = GuardianEngine::new(backend.clone(), paths).expect("engine");
+        let mut cfg = engine.config();
+        cfg.alerts.toast_enabled = false;
+        cfg.general.monitor_docker = false;
+        engine.update_config(cfg).expect("cfg");
+
+        let alerts = engine.tick_guardian().await.expect("tick 1");
+        assert!(
+            !alerts.is_empty(),
+            "passive background tick must still fire Warning alert on low WSL drive"
+        );
+        assert!(
+            backend.scripts().is_empty(),
+            "default background tick must perform ZERO wsl_exec filesystem traversals"
+        );
+        assert_eq!(engine.recent_history(10).len(), 1);
+    }
+
+    #[tokio::test]
     async fn tick_guardian_never_wakes_stopped_wsl_distro() {
         let backend = Arc::new(MockBackend::new(DistroRunState::Stopped));
         let paths = temp_paths("stopped");
@@ -1059,6 +1104,7 @@ mod tests {
         let mut cfg = engine.config();
         cfg.alerts.toast_enabled = false;
         cfg.general.monitor_docker = false;
+        cfg.rules.background_auto_scan = true;
         engine.update_config(cfg).expect("cfg");
 
         engine.tick_guardian().await.expect("tick 1");
@@ -1077,13 +1123,14 @@ mod tests {
         let mut cfg = engine.config();
         cfg.alerts.toast_enabled = false;
         cfg.general.monitor_docker = false;
+        cfg.rules.background_auto_scan = true;
         engine.update_config(cfg).expect("cfg");
 
         engine.tick_guardian().await.expect("tick 1");
         let after_first = backend.scripts();
         assert!(
             !after_first.is_empty(),
-            "first Warning tick with running WSL should run lightweight scan"
+            "opt-in Warning tick with running WSL should run lightweight scan"
         );
         assert!(
             after_first
@@ -1141,6 +1188,7 @@ mod tests {
         let mut cfg = engine.config();
         cfg.alerts.toast_enabled = false;
         cfg.general.monitor_docker = false;
+        cfg.rules.background_auto_scan = true;
         engine.update_config(cfg).expect("cfg");
 
         let alerts = engine.tick_guardian().await.expect("tick");
@@ -1162,6 +1210,7 @@ mod tests {
         let mut cfg = engine.config();
         cfg.alerts.toast_enabled = false;
         cfg.general.monitor_docker = false;
+        cfg.rules.background_auto_scan = true;
         engine.update_config(cfg).expect("cfg");
 
         // Pre-populate a prior scan result.
