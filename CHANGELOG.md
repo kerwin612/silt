@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.1.2] - 2026-12-15
+
+### Changed & Fixed — Passive-First Zero Background Filesystem Traversal
+- **Zero background WSL filesystem traversal by default (`rules.background_auto_scan = false`)**:
+  - Background daemon ticks now perform **0 `du`**, **0 `find`**, and **0 `/proc` scans** inside WSL by default — completely eliminating `vmmemWSL` dentry/inode slab cache creep even on drives permanently below warning thresholds.
+  - Deep scans (24 built-in rules, `rules.d/*.toml`, heuristic drill-down, `SafetyGate`) run strictly on demand via `silt scan`, the GUI **Scan** button, or MCP `scan_findings`. Users who explicitly want cooled-down background attribution scans can still opt in via `rules.background_auto_scan = true`.
+- **Zero background `docker system df` & redundant WSL subprocesses**:
+  - Passive snapshots now inspect Docker Desktop via Win32 `GetCompressedFileSizeW` on `docker_data.vhdx` only (<1ms, 0 child processes); `docker system df` runs only during explicit scans.
+  - Cached `wsl.exe --version` in-process instead of spawning it every poll tick.
+  - Skipped `df -B1 /` on `docker-desktop` (BusyBox distro where GNU `df -B1` fails).
+- **Zero-I/O VHDX growth attribution in Toast alerts**:
+  - Threshold and sudden-drop alerts now report exact WSL VHDX allocation, bloat, and VHDX delta growth (`Ubuntu VHDX grew +X GB`) using O(1) metadata without running any background `du`.
+
 ## [0.1.1] - 2026-12-14
 
 ### Fixed
